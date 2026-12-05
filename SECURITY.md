@@ -23,4 +23,4 @@ If you discover a security issue or dependency vulnerability:
 2. Report it privately using GitHub's **Security Advisories** tab (`Security` → `Advisories` → `Report a vulnerability`) on this repository, or contact the maintainer directly.
 3. Please include steps to reproduce the issue, your Python/PM4Py version, and any relevant error logs.
 
-You can expect an initial acknowledgment within **7 days**. Once reviewed, confirmed issues will be patched on `main`, and declined reports will receive a brief explanation.
+I might try and solve it if I remember about this project.
