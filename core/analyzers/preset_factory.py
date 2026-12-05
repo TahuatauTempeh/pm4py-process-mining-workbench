@@ -1,0 +1,194 @@
+# factory that builds optional preset queries (such as FBPM Chapter 11 exercises)
+# using the exact same general-purpose analyzer classes
+
+from core.analyzers.all_cases_analyzer import AllCasesAnalyzer
+from core.analyzers.contains_activity_analyzer import ContainsActivityAnalyzer
+from core.analyzers.endpoint_activity_analyzer import EndpointActivityAnalyzer
+from core.analyzers.eventually_follows_analyzer import EventuallyFollowsAnalyzer
+from core.analyzers.repeated_activity_analyzer import RepeatedActivityAnalyzer
+from core.analyzers.same_resource_analyzer import SameResourceAnalyzer
+
+
+class AnalysisPresetFactory:
+    """creates reusable analyzer configurations and optional FBPM Chapter 11 presets."""
+
+    # methods
+    @staticmethod
+    def get_fbpm_chapter11_presets():
+        """return preset metadata dicts used to populate general query controls."""
+        return [
+            {
+                "code": "11.7 A & B",
+                "label": "11.7 A & B — All Cases & Mean Cycle Time",
+                "rule_type": "all_cases",
+                "activity_a": "",
+                "activity_b": "",
+                "position": "last",
+                "min_occurrences": 2,
+                "lifecycle": "any",
+            },
+            {
+                "code": "11.7 C",
+                "label": "11.7 C — Successful Cases (Contains O_Accepted)",
+                "rule_type": "contains",
+                "activity_a": "O_Accepted",
+                "activity_b": "",
+                "position": "last",
+                "min_occurrences": 2,
+                "lifecycle": "any",
+            },
+            {
+                "code": "11.7 D",
+                "label": "11.7 D — Unsuccessful Cases (Contains O_Refused)",
+                "rule_type": "contains",
+                "activity_a": "O_Refused",
+                "activity_b": "",
+                "position": "last",
+                "min_occurrences": 2,
+                "lifecycle": "any",
+            },
+            {
+                "code": "11.7 E",
+                "label": "11.7 E — Canceled Cases (Ends With O_Cancelled)",
+                "rule_type": "endpoint",
+                "activity_a": "O_Cancelled",
+                "activity_b": "",
+                "position": "last",
+                "min_occurrences": 2,
+                "lifecycle": "any",
+            },
+            {
+                "code": "11.15",
+                "label": "11.15 — W_Assess Potential Fraud Completed >= 2x",
+                "rule_type": "repeated",
+                "activity_a": "W_Assess potential fraud",
+                "activity_b": "",
+                "position": "last",
+                "min_occurrences": 2,
+                "lifecycle": "complete",
+            },
+            {
+                "code": "11.18",
+                "label": "11.18 — W_Assess Potential Fraud Completed >= 2x (Same Resource)",
+                "rule_type": "same_resource",
+                "activity_a": "W_Assess potential fraud",
+                "activity_b": "",
+                "position": "last",
+                "min_occurrences": 2,
+                "lifecycle": "complete",
+            },
+            {
+                "code": "11.22",
+                "label": "11.22 — O_Cancelled Eventually Followed By O_Accepted",
+                "rule_type": "eventually_follows",
+                "activity_a": "O_Cancelled",
+                "activity_b": "O_Accepted",
+                "position": "last",
+                "min_occurrences": 2,
+                "lifecycle": "any",
+            },
+        ]
+
+    @staticmethod
+    def resolve_activity_name(requested_name, available_activities):
+        """match activity name case-insensitively against the loaded log if possible."""
+        if not requested_name:
+            return ""
+        if requested_name in available_activities:
+            return requested_name
+
+        lookup = {name.lower(): name for name in available_activities}
+        return lookup.get(requested_name.lower(), requested_name)
+
+    @classmethod
+    def build_analyzer(
+        cls,
+        rule_type,
+        activity_a="",
+        activity_b="",
+        position="last",
+        min_occurrences=2,
+        lifecycle="any",
+        custom_title=None,
+    ):
+        """instantiate the appropriate BaseCaseAnalyzer subclass polymorphically."""
+        if rule_type == "all_cases":
+            return AllCasesAnalyzer(custom_title=custom_title)
+
+        if rule_type == "contains":
+            if not activity_a:
+                raise ValueError("Please select an activity for the Contains rule.")
+            return ContainsActivityAnalyzer(
+                activity_name=activity_a,
+                lifecycle_filter=lifecycle,
+                custom_title=custom_title,
+            )
+
+        if rule_type == "endpoint":
+            if not activity_a:
+                raise ValueError("Please select an activity for the Endpoint rule.")
+            return EndpointActivityAnalyzer(
+                activity_name=activity_a,
+                position=position,
+                custom_title=custom_title,
+            )
+
+        if rule_type == "repeated":
+            if not activity_a:
+                raise ValueError("Please select an activity for the Repeated Activity rule.")
+            return RepeatedActivityAnalyzer(
+                activity_name=activity_a,
+                min_occurrences=min_occurrences,
+                lifecycle_filter=lifecycle,
+                custom_title=custom_title,
+            )
+
+        if rule_type == "same_resource":
+            if not activity_a:
+                raise ValueError("Please select an activity for the Same-Resource rule.")
+            return SameResourceAnalyzer(
+                activity_name=activity_a,
+                min_occurrences=min_occurrences,
+                lifecycle_filter=lifecycle,
+                custom_title=custom_title,
+            )
+
+        if rule_type == "eventually_follows":
+            if not activity_a or not activity_b:
+                raise ValueError(
+                    "Please select both First Activity and Second Activity."
+                )
+            return EventuallyFollowsAnalyzer(
+                first_activity=activity_a,
+                second_activity=activity_b,
+                lifecycle_filter=lifecycle,
+                custom_title=custom_title,
+            )
+
+        raise ValueError(f"Unknown analyzer rule_type: {rule_type}")
+
+    @classmethod
+    def build_fbpm_suite(cls, available_activities):
+        """build all FBPM Chapter 11 analyzers with activity casing resolved for the log."""
+        analyzers = []
+        for preset in cls.get_fbpm_chapter11_presets():
+            resolved_a = cls.resolve_activity_name(
+                preset["activity_a"],
+                available_activities,
+            )
+            resolved_b = cls.resolve_activity_name(
+                preset["activity_b"],
+                available_activities,
+            )
+            analyzers.append(
+                cls.build_analyzer(
+                    rule_type=preset["rule_type"],
+                    activity_a=resolved_a,
+                    activity_b=resolved_b,
+                    position=preset["position"],
+                    min_occurrences=preset["min_occurrences"],
+                    lifecycle=preset["lifecycle"],
+                    custom_title=preset["label"],
+                )
+            )
+        return analyzers

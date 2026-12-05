@@ -1,0 +1,777 @@
+# general-purpose case query & analysis panel (F03-F07)
+# uses lightweight 200-row paginated tables, treeview reuse, and lazy evidence rendering
+# so switching queries and inspecting large logs stays responsive
+
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+from core.analyzers.preset_factory import AnalysisPresetFactory
+from core.case_explorer import CaseExplorerService
+from core.exporter import CaseListCsvExporter, SummaryCsvExporter
+from ui.base_panel import BasePanel
+
+
+class QueryPanel(BasePanel):
+    """general-purpose polymorphic case analyzer interface with optional exercise presets."""
+
+    _PAGE_SIZE = 200
+    _RULE_OPTIONS = [
+        ("All Cases & Cycle Time", "all_cases"),
+        ("Contains Activity", "contains"),
+        ("Endpoint Activity (First / Last)", "endpoint"),
+        ("Repeated Activity (Min Occurrences)", "repeated"),
+        ("Repeated by Same Resource", "same_resource"),
+        ("Eventually Follows (A -> B)", "eventually_follows"),
+    ]
+
+    # constructor
+    def __init__(self, parent, app_controller):
+        # attributes
+        self._case_explorer_service = CaseExplorerService()
+        self._summary_exporter = SummaryCsvExporter()
+        self._case_list_exporter = CaseListCsvExporter()
+
+        self._label_to_rule = {label: code for label, code in self._RULE_OPTIONS}
+        self._rule_to_label = {code: label for label, code in self._RULE_OPTIONS}
+
+        self._presets = AnalysisPresetFactory.get_fbpm_chapter11_presets()
+        self._preset_by_label = {item["label"]: item for item in self._presets}
+
+        self._current_result = None
+        self._suite_results = []
+        self._filtered_cases_df = None
+        self._cases_page = 0
+        self._cases_total_pages = 1
+        self._cases_columns = []
+
+        self._evidence_page = 0
+        self._evidence_total_pages = 1
+        self._evidence_columns = []
+        self._evidence_dirty = False
+
+        # tk state variables
+        self._rule_label_var = tk.StringVar(value=self._RULE_OPTIONS[1][0])
+        self._activity_a_var = tk.StringVar(value="")
+        self._activity_b_var = tk.StringVar(value="")
+        self._position_var = tk.StringVar(value="last")
+        self._min_occ_var = tk.StringVar(value="2")
+        self._lifecycle_var = tk.StringVar(value="any")
+        self._preset_var = tk.StringVar(value=self._presets[0]["label"])
+        self._case_search_var = tk.StringVar(value="")
+
+        # kpi variables
+        self._matched_count_var = tk.StringVar(value="-")
+        self._denominator_var = tk.StringVar(value="-")
+        self._percentage_var = tk.StringVar(value="-")
+        self._mean_cycle_var = tk.StringVar(value="-")
+        self._median_cycle_var = tk.StringVar(value="-")
+        self._rule_summary_var = tk.StringVar(
+            value="Configure a general-purpose query above (or choose a preset) and click 'Run Query'."
+        )
+        self._cases_hint_var = tk.StringVar(value="")
+        self._evidence_hint_var = tk.StringVar(value="")
+
+        super().__init__(parent, app_controller)
+
+    # getters
+    def get_tab_title(self):
+        return "2. Case Query & Analysis"
+
+    def get_current_result(self):
+        return self._current_result
+
+    # methods
+    def _build_ui(self):
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(3, weight=1)
+
+        # row 0: general-purpose query builder card
+        builder_card = ttk.Labelframe(
+            self,
+            text="General-Purpose Case Query Builder (Works on Any Event Log)",
+            style="Card.TLabelframe",
+            padding=(12, 8),
+        )
+        builder_card.grid(row=0, column=0, sticky="ew", padx=12, pady=(10, 6))
+        for col_index in range(6):
+            builder_card.columnconfigure(col_index, weight=1 if col_index in (1, 3) else 0)
+
+        ttk.Label(builder_card, text="Rule Type:", style="CardText.TLabel").grid(
+            row=0, column=0, sticky="w", padx=(0, 6), pady=3
+        )
+        self._rule_combo = ttk.Combobox(
+            builder_card,
+            textvariable=self._rule_label_var,
+            values=[label for label, _code in self._RULE_OPTIONS],
+            state="readonly",
+            width=30,
+        )
+        self._rule_combo.grid(row=0, column=1, sticky="ew", padx=(0, 12), pady=3)
+        self._rule_combo.bind("<<ComboboxSelected>>", lambda _e: self._update_control_states())
+
+        ttk.Label(builder_card, text="Activity A:", style="CardText.TLabel").grid(
+            row=0, column=2, sticky="w", padx=(0, 6), pady=3
+        )
+        self._activity_a_combo = ttk.Combobox(
+            builder_card,
+            textvariable=self._activity_a_var,
+            width=28,
+        )
+        self._activity_a_combo.grid(row=0, column=3, sticky="ew", padx=(0, 12), pady=3)
+
+        ttk.Label(builder_card, text="Lifecycle:", style="CardText.TLabel").grid(
+            row=0, column=4, sticky="w", padx=(0, 6), pady=3
+        )
+        self._lifecycle_combo = ttk.Combobox(
+            builder_card,
+            textvariable=self._lifecycle_var,
+            values=["any", "complete", "start", "schedule", "abort"],
+            width=14,
+        )
+        self._lifecycle_combo.grid(row=0, column=5, sticky="ew", pady=3)
+
+        ttk.Label(builder_card, text="Activity B (Follows):", style="CardText.TLabel").grid(
+            row=1, column=0, sticky="w", padx=(0, 6), pady=3
+        )
+        self._activity_b_combo = ttk.Combobox(
+            builder_card,
+            textvariable=self._activity_b_var,
+            width=30,
+        )
+        self._activity_b_combo.grid(row=1, column=1, sticky="ew", padx=(0, 12), pady=3)
+
+        ttk.Label(builder_card, text="Endpoint Position:", style="CardText.TLabel").grid(
+            row=1, column=2, sticky="w", padx=(0, 6), pady=3
+        )
+        self._position_combo = ttk.Combobox(
+            builder_card,
+            textvariable=self._position_var,
+            values=["last", "first"],
+            state="readonly",
+            width=12,
+        )
+        self._position_combo.grid(row=1, column=3, sticky="w", padx=(0, 12), pady=3)
+
+        ttk.Label(builder_card, text="Min Occurrences:", style="CardText.TLabel").grid(
+            row=1, column=4, sticky="w", padx=(0, 6), pady=3
+        )
+        self._min_occ_spin = ttk.Spinbox(
+            builder_card,
+            from_=1,
+            to=100,
+            textvariable=self._min_occ_var,
+            width=12,
+        )
+        self._min_occ_spin.grid(row=1, column=5, sticky="w", pady=3)
+
+        # buttons row inside query builder
+        action_bar = ttk.Frame(builder_card, style="Card.TFrame")
+        action_bar.grid(row=2, column=0, columnspan=6, sticky="ew", pady=(8, 2))
+
+        ttk.Button(
+            action_bar,
+            text="Run Query",
+            style="Primary.TButton",
+            command=self._run_single_query,
+        ).pack(side="left", padx=(0, 6))
+        ttk.Button(
+            action_bar,
+            text="Reset Results",
+            style="Secondary.TButton",
+            command=self.reset_view,
+        ).pack(side="left", padx=(0, 16))
+
+        ttk.Label(
+            action_bar,
+            text="FBPM Ch. 11 Preset:",
+            style="CardText.TLabel",
+        ).pack(side="left", padx=(0, 6))
+        self._preset_combo = ttk.Combobox(
+            action_bar,
+            textvariable=self._preset_var,
+            values=[item["label"] for item in self._presets],
+            state="readonly",
+            width=42,
+        )
+        self._preset_combo.pack(side="left", padx=(0, 6))
+        ttk.Button(
+            action_bar,
+            text="Load & Run Preset",
+            style="Secondary.TButton",
+            command=self._load_and_run_preset,
+        ).pack(side="left", padx=(0, 6))
+        ttk.Button(
+            action_bar,
+            text="Run Full Ch. 11 Suite",
+            style="Primary.TButton",
+            command=self._run_fbpm_suite,
+        ).pack(side="left")
+
+        # row 1: kpi strip
+        kpi_row = ttk.Frame(self, padding=(12, 4, 12, 4))
+        kpi_row.grid(row=1, column=0, sticky="ew")
+        for col_index in range(5):
+            kpi_row.columnconfigure(col_index, weight=1)
+
+        kpis = [
+            ("Matched Cases", self._matched_count_var),
+            ("Total Cases (Denominator)", self._denominator_var),
+            ("Percentage (%)", self._percentage_var),
+            ("Mean Cycle Time (days)", self._mean_cycle_var),
+            ("Median Cycle Time (days)", self._median_cycle_var),
+        ]
+        for col_index, (title, variable) in enumerate(kpis):
+            card = self.create_kpi_card(kpi_row, title, variable)
+            card.grid(row=0, column=col_index, sticky="nsew", padx=(0 if col_index == 0 else 8, 0))
+
+        # row 2: applied rule + export bar
+        rule_card = ttk.Frame(self, style="Card.TFrame", padding=(12, 8))
+        rule_card.configure(borderwidth=1, relief="solid")
+        rule_card.grid(row=2, column=0, sticky="ew", padx=12, pady=(2, 6))
+        rule_card.columnconfigure(0, weight=1)
+
+        ttk.Label(
+            rule_card,
+            textvariable=self._rule_summary_var,
+            style="CardText.TLabel",
+            wraplength=880,
+            justify="left",
+        ).grid(row=0, column=0, sticky="w")
+
+        export_box = ttk.Frame(rule_card, style="Card.TFrame")
+        export_box.grid(row=0, column=1, sticky="e", padx=(12, 0))
+        ttk.Button(
+            export_box,
+            text="Export Summary CSV",
+            style="Secondary.TButton",
+            command=self._export_summary_csv,
+        ).pack(side="left", padx=(0, 6))
+        ttk.Button(
+            export_box,
+            text="Export Matched Cases CSV",
+            style="Secondary.TButton",
+            command=self._export_cases_csv,
+        ).pack(side="left")
+
+        # row 3: results notebook (Matched Cases, Event Evidence, Batch Suite Summary)
+        self._result_tabs = ttk.Notebook(self)
+        self._result_tabs.grid(row=3, column=0, sticky="nsew", padx=12, pady=(0, 12))
+        self._result_tabs.bind("<<NotebookTabChanged>>", self._on_result_tab_changed)
+
+        # tab A: matched cases (paginated)
+        cases_tab = ttk.Frame(self._result_tabs, padding=8)
+        cases_tab.rowconfigure(1, weight=1)
+        cases_tab.columnconfigure(0, weight=1)
+
+        cases_toolbar = ttk.Frame(cases_tab)
+        cases_toolbar.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        ttk.Label(cases_toolbar, text="Search Case ID:").pack(side="left", padx=(0, 6))
+        case_search_entry = ttk.Entry(
+            cases_toolbar,
+            textvariable=self._case_search_var,
+            width=26,
+        )
+        case_search_entry.pack(side="left", padx=(0, 6))
+        case_search_entry.bind("<Return>", lambda _e: self._apply_matched_case_search())
+        ttk.Button(
+            cases_toolbar,
+            text="Filter",
+            style="Secondary.TButton",
+            command=self._apply_matched_case_search,
+        ).pack(side="left", padx=(0, 6))
+        ttk.Button(
+            cases_toolbar,
+            text="Open Selected Case in Explorer",
+            style="Primary.TButton",
+            command=self._open_selected_case,
+        ).pack(side="left", padx=(0, 10))
+
+        ttk.Button(
+            cases_toolbar,
+            text="Next >",
+            style="Secondary.TButton",
+            command=lambda: self._change_cases_page(1),
+        ).pack(side="right")
+        ttk.Button(
+            cases_toolbar,
+            text="< Prev",
+            style="Secondary.TButton",
+            command=lambda: self._change_cases_page(-1),
+        ).pack(side="right", padx=(0, 4))
+        ttk.Label(cases_toolbar, textvariable=self._cases_hint_var).pack(side="right", padx=(0, 10))
+
+        self._cases_table_holder = ttk.Frame(cases_tab)
+        self._cases_table_holder.grid(row=1, column=0, sticky="nsew")
+        self._cases_table_holder.rowconfigure(0, weight=1)
+        self._cases_table_holder.columnconfigure(0, weight=1)
+        self._cases_tree = None
+        self._ensure_cases_treeview(["case_id", "event_count", "duration_days", "start_time", "end_time"])
+
+        self._result_tabs.add(cases_tab, text="Matched Cases")
+
+        # tab B: event evidence (paginated + lazy-rendered)
+        evidence_tab = ttk.Frame(self._result_tabs, padding=8)
+        evidence_tab.rowconfigure(1, weight=1)
+        evidence_tab.columnconfigure(0, weight=1)
+
+        evidence_bar = ttk.Frame(evidence_tab)
+        evidence_bar.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        ttk.Label(
+            evidence_bar,
+            text="Event rows proving why the matched cases satisfied the rule.",
+        ).pack(side="left")
+        ttk.Button(
+            evidence_bar,
+            text="Next >",
+            style="Secondary.TButton",
+            command=lambda: self._change_evidence_page(1),
+        ).pack(side="right")
+        ttk.Button(
+            evidence_bar,
+            text="< Prev",
+            style="Secondary.TButton",
+            command=lambda: self._change_evidence_page(-1),
+        ).pack(side="right", padx=(0, 4))
+        ttk.Label(evidence_bar, textvariable=self._evidence_hint_var).pack(side="right", padx=(0, 10))
+
+        self._evidence_holder = ttk.Frame(evidence_tab)
+        self._evidence_holder.grid(row=1, column=0, sticky="nsew")
+        self._evidence_holder.rowconfigure(0, weight=1)
+        self._evidence_holder.columnconfigure(0, weight=1)
+        self._evidence_tree = None
+        self._ensure_evidence_treeview(["case_id", "timestamp", "activity", "lifecycle", "resource"])
+
+        self._result_tabs.add(evidence_tab, text="Event Evidence")
+
+        # tab C: batch suite results (for FBPM Chapter 11 summary)
+        suite_tab = ttk.Frame(self._result_tabs, padding=8)
+        suite_tab.rowconfigure(1, weight=1)
+        suite_tab.columnconfigure(0, weight=1)
+        ttk.Label(
+            suite_tab,
+            text="Click any row below to inspect its matched cases and event evidence.",
+        ).grid(row=0, column=0, sticky="w", pady=(0, 6))
+
+        suite_container, self._suite_tree = self.create_scrollable_treeview(
+            suite_tab,
+            columns=(
+                "Analysis",
+                "Matched Cases",
+                "Total Cases (Denominator)",
+                "Percentage (%)",
+                "Mean Cycle Time (days)",
+                "Rule",
+            ),
+            headings=(
+                "Analysis / Exercise",
+                "Matched Cases",
+                "Denominator",
+                "Percentage (%)",
+                "Mean Cycle (days)",
+                "Rule Applied",
+            ),
+            column_widths=(280, 110, 100, 110, 130, 360),
+        )
+        suite_container.grid(row=1, column=0, sticky="nsew")
+        self._suite_tree.bind("<<TreeviewSelect>>", self._on_suite_row_selected)
+        self._result_tabs.add(suite_tab, text="Batch Suite Summary")
+
+        self._update_control_states()
+
+    def on_log_loaded(self, event_log):
+        self._event_log = event_log
+        activities = event_log.get_unique_activities()
+        lifecycles = ["any"] + event_log.get_unique_lifecycles()
+
+        self._activity_a_combo["values"] = activities
+        self._activity_b_combo["values"] = activities
+        self._lifecycle_combo["values"] = lifecycles
+
+        if activities:
+            self._activity_a_var.set(activities[0])
+            self._activity_b_var.set(activities[-1] if len(activities) > 1 else activities[0])
+        else:
+            self._activity_a_var.set("")
+            self._activity_b_var.set("")
+
+        self._lifecycle_var.set("any")
+        self.reset_view()
+
+    def reset_view(self):
+        self._current_result = None
+        self._suite_results = []
+        self._filtered_cases_df = None
+        self._cases_page = 0
+        self._evidence_page = 0
+        self._evidence_dirty = False
+        self._case_search_var.set("")
+        self._matched_count_var.set("-")
+        self._denominator_var.set("-")
+        self._percentage_var.set("-")
+        self._mean_cycle_var.set("-")
+        self._median_cycle_var.set("-")
+        self._cases_hint_var.set("")
+        self._evidence_hint_var.set("")
+        self._rule_summary_var.set(
+            "Configure a general-purpose query above (or choose a preset) and click 'Run Query'."
+        )
+        if self._cases_tree is not None:
+            self._cases_tree.delete(*self._cases_tree.get_children())
+        if self._evidence_tree is not None:
+            self._evidence_tree.delete(*self._evidence_tree.get_children())
+        self._suite_tree.delete(*self._suite_tree.get_children())
+
+    def _update_control_states(self):
+        rule_code = self._label_to_rule.get(self._rule_label_var.get(), "all_cases")
+
+        needs_a = rule_code in ("contains", "endpoint", "repeated", "same_resource", "eventually_follows")
+        needs_b = rule_code == "eventually_follows"
+        needs_pos = rule_code == "endpoint"
+        needs_min = rule_code in ("repeated", "same_resource")
+        needs_lifecycle = rule_code in ("contains", "repeated", "same_resource", "eventually_follows")
+
+        self._activity_a_combo.configure(state="normal" if needs_a else "disabled")
+        self._activity_b_combo.configure(state="normal" if needs_b else "disabled")
+        self._position_combo.configure(state="readonly" if needs_pos else "disabled")
+        self._min_occ_spin.configure(state="normal" if needs_min else "disabled")
+        self._lifecycle_combo.configure(state="normal" if needs_lifecycle else "disabled")
+
+    def _run_single_query(self, custom_title=None):
+        if self._event_log is None:
+            messagebox.showwarning("No Dataset", "Please open an XES event log first.")
+            return
+
+        rule_code = self._label_to_rule.get(self._rule_label_var.get(), "all_cases")
+        try:
+            min_occ = int(self._min_occ_var.get()) if self._min_occ_var.get() else 2
+            analyzer = AnalysisPresetFactory.build_analyzer(
+                rule_type=rule_code,
+                activity_a=self._activity_a_var.get().strip(),
+                activity_b=self._activity_b_var.get().strip(),
+                position=self._position_var.get().strip(),
+                min_occurrences=min_occ,
+                lifecycle=self._lifecycle_var.get().strip() or "any",
+                custom_title=custom_title,
+            )
+        except Exception as error:
+            messagebox.showerror("Invalid Query", str(error))
+            return
+
+        event_log = self._event_log
+
+        def task(report):
+            report(f"Running analysis: {analyzer.get_title()}...")
+            return analyzer.run(event_log)
+
+        self._app.run_background_task(
+            task_function=task,
+            on_success=self._display_single_result,
+        )
+
+    def _load_and_run_preset(self):
+        if self._event_log is None:
+            messagebox.showwarning("No Dataset", "Please open an XES event log first.")
+            return
+
+        preset = self._preset_by_label.get(self._preset_var.get())
+        if preset is None:
+            return
+
+        available = self._event_log.get_unique_activities()
+        resolved_a = AnalysisPresetFactory.resolve_activity_name(preset["activity_a"], available)
+        resolved_b = AnalysisPresetFactory.resolve_activity_name(preset["activity_b"], available)
+
+        self._rule_label_var.set(self._rule_to_label[preset["rule_type"]])
+        self._activity_a_var.set(resolved_a)
+        self._activity_b_var.set(resolved_b)
+        self._position_var.set(preset["position"])
+        self._min_occ_var.set(str(preset["min_occurrences"]))
+        self._lifecycle_var.set(preset["lifecycle"])
+        self._update_control_states()
+
+        missing = [
+            name
+            for name in (resolved_a, resolved_b)
+            if name and name not in available
+        ]
+        if missing:
+            messagebox.showinfo(
+                "Preset Notice",
+                f"The selected FBPM Chapter 11 preset references activity {missing}, "
+                f"which does not appear in '{self._event_log.get_file_name()}'.\n\n"
+                "The query will still run dynamically (returning 0 matches). "
+                "You can pick any activity from the dropdowns to query this dataset instead.",
+            )
+
+        self._run_single_query(custom_title=preset["label"])
+
+    def _run_fbpm_suite(self):
+        if self._event_log is None:
+            messagebox.showwarning("No Dataset", "Please open an XES event log first.")
+            return
+
+        event_log = self._event_log
+        analyzers = AnalysisPresetFactory.build_fbpm_suite(
+            event_log.get_unique_activities()
+        )
+
+        def task(report):
+            results = []
+            for index, analyzer in enumerate(analyzers, start=1):
+                report(f"Running suite ({index}/{len(analyzers)}): {analyzer.get_title()}...")
+                results.append(analyzer.run(event_log))
+            return results
+
+        def on_done(results):
+            self._suite_results = results
+            self._suite_tree.delete(*self._suite_tree.get_children())
+            for idx, result in enumerate(results):
+                summary = result.to_summary_dict()
+                self._suite_tree.insert(
+                    "",
+                    tk.END,
+                    iid=str(idx),
+                    values=(
+                        summary["Analysis"],
+                        f"{summary['Matched Cases']:,}",
+                        f"{summary['Total Cases (Denominator)']:,}",
+                        f"{summary['Percentage (%)']:.4f}%",
+                        summary["Mean Cycle Time (days)"],
+                        summary["Rule"],
+                    ),
+                )
+            if results:
+                self._display_single_result(results[0])
+                self._result_tabs.select(2)
+            self._app.set_status(
+                f"Completed all {len(results)} FBPM Chapter 11 analyses dynamically."
+            )
+
+        self._app.run_background_task(task_function=task, on_success=on_done)
+
+    def _on_suite_row_selected(self, _event):
+        selected = self._suite_tree.selection()
+        if not selected:
+            return
+        index = int(selected[0])
+        if 0 <= index < len(self._suite_results):
+            self._display_single_result(self._suite_results[index])
+
+    def _on_result_tab_changed(self, _event):
+        # render evidence lazily only when user switches to tab index 1
+        if self._result_tabs.index(self._result_tabs.select()) == 1 and self._evidence_dirty:
+            self._render_evidence_page()
+
+    def _display_single_result(self, result):
+        self._current_result = result
+        self._app.set_latest_analysis_result(result)
+
+        self._matched_count_var.set(f"{result.get_matched_case_count():,}")
+        self._denominator_var.set(f"{result.get_total_case_count():,}")
+        self._percentage_var.set(f"{result.get_percentage():.4f}%")
+
+        mean_val = result.get_mean_cycle_time_days()
+        median_val = result.get_median_cycle_time_days()
+        self._mean_cycle_var.set(f"{mean_val:.4f}" if mean_val is not None else "N/A")
+        self._median_cycle_var.set(f"{median_val:.4f}" if median_val is not None else "N/A")
+
+        notes_text = " | ".join(result.get_notes())
+        self._rule_summary_var.set(
+            f"[{result.get_analysis_title()}]  Rule: {result.get_rule_description()}\n"
+            f"Audit Notes: {notes_text}" if notes_text else
+            f"[{result.get_analysis_title()}]  Rule: {result.get_rule_description()}"
+        )
+
+        self._case_search_var.set("")
+        self._cases_page = 0
+        self._evidence_page = 0
+        self._apply_matched_case_search()
+
+        # only render evidence immediately if the Evidence sub-tab is currently visible
+        self._evidence_dirty = True
+        if self._result_tabs.index(self._result_tabs.select()) == 1:
+            self._render_evidence_page()
+
+        self._app.set_status(
+            f"Finished '{result.get_analysis_title()}': "
+            f"{result.get_matched_case_count():,} / {result.get_total_case_count():,} cases matched."
+        )
+
+    def _apply_matched_case_search(self):
+        if self._current_result is None:
+            return
+
+        self._cases_page = 0
+        self._filtered_cases_df = self._case_explorer_service.filter_cases_by_query(
+            self._current_result.get_matched_cases_ref(),
+            self._case_search_var.get(),
+        )
+        self._render_cases_page()
+
+    def _change_cases_page(self, delta):
+        if self._filtered_cases_df is None or self._filtered_cases_df.empty:
+            return
+        new_page = max(0, min(self._cases_total_pages - 1, self._cases_page + delta))
+        if new_page != self._cases_page:
+            self._cases_page = new_page
+            self._render_cases_page()
+
+    def _render_cases_page(self):
+        if self._filtered_cases_df is None:
+            return
+
+        columns = (
+            list(self._filtered_cases_df.columns)
+            if not self._filtered_cases_df.empty
+            else ["case_id", "event_count", "duration_days", "start_time", "end_time"]
+        )
+        display_columns = [col for col in columns if col != "duration_seconds"]
+        self._ensure_cases_treeview(display_columns)
+
+        formatters = {
+            "duration_days": lambda value: f"{float(value):.4f}" if value != "" else "",
+            "event_count": lambda value: f"{int(value):,}" if value != "" else "",
+        }
+        page, total_pages, start_row, end_row, total = self.populate_treeview_page(
+            self._cases_tree,
+            self._filtered_cases_df,
+            display_columns,
+            page_index=self._cases_page,
+            page_size=self._PAGE_SIZE,
+            formatters=formatters,
+        )
+        self._cases_page = page
+        self._cases_total_pages = total_pages
+        if total == 0:
+            self._cases_hint_var.set("0 matched cases")
+        else:
+            self._cases_hint_var.set(
+                f"Page {page + 1}/{total_pages} ({start_row:,}-{end_row:,} of {total:,})"
+            )
+
+    def _change_evidence_page(self, delta):
+        if self._current_result is None:
+            return
+        new_page = max(0, min(self._evidence_total_pages - 1, self._evidence_page + delta))
+        if new_page != self._evidence_page:
+            self._evidence_page = new_page
+            self._render_evidence_page()
+
+    def _render_evidence_page(self):
+        if self._current_result is None:
+            return
+
+        self._evidence_dirty = False
+        evidence_df = self._current_result.get_evidence_ref()
+        columns = (
+            list(evidence_df.columns)
+            if not evidence_df.empty
+            else ["case_id", "timestamp", "activity", "lifecycle", "resource"]
+        )
+        self._ensure_evidence_treeview(columns)
+        page, total_pages, start_row, end_row, total = self.populate_treeview_page(
+            self._evidence_tree,
+            evidence_df,
+            columns,
+            page_index=self._evidence_page,
+            page_size=self._PAGE_SIZE,
+        )
+        self._evidence_page = page
+        self._evidence_total_pages = total_pages
+        if total == 0:
+            self._evidence_hint_var.set("0 evidence rows")
+        else:
+            self._evidence_hint_var.set(
+                f"Page {page + 1}/{total_pages} ({start_row:,}-{end_row:,} of {total:,})"
+            )
+
+    def _ensure_cases_treeview(self, columns):
+        # reuse existing treeview when columns have not changed
+        if self._cases_tree is not None and list(columns) == self._cases_columns:
+            return
+
+        self._cases_columns = list(columns)
+        for child in self._cases_table_holder.winfo_children():
+            child.destroy()
+
+        headings = [col.replace("_", " ").title() for col in columns]
+        container, self._cases_tree = self.create_scrollable_treeview(
+            self._cases_table_holder,
+            columns=columns,
+            headings=headings,
+            column_widths=[160 for _ in columns],
+        )
+        container.grid(row=0, column=0, sticky="nsew")
+        self._cases_tree.bind("<Double-1>", lambda _e: self._open_selected_case())
+
+    def _ensure_evidence_treeview(self, columns):
+        if self._evidence_tree is not None and list(columns) == self._evidence_columns:
+            return
+
+        self._evidence_columns = list(columns)
+        for child in self._evidence_holder.winfo_children():
+            child.destroy()
+
+        headings = [col.replace("_", " ").title() for col in columns]
+        container, self._evidence_tree = self.create_scrollable_treeview(
+            self._evidence_holder,
+            columns=columns,
+            headings=headings,
+            column_widths=[165 for _ in columns],
+        )
+        container.grid(row=0, column=0, sticky="nsew")
+
+    def _open_selected_case(self):
+        if self._cases_tree is None:
+            return
+        selected = self._cases_tree.selection()
+        if not selected:
+            messagebox.showinfo("Select a Case", "Please select a case row to inspect.")
+            return
+        values = self._cases_tree.item(selected[0], "values")
+        if values:
+            self._app.open_case_in_explorer(
+                str(values[0]),
+                analysis_result=self._current_result,
+            )
+
+    def _export_summary_csv(self):
+        data_to_export = self._suite_results if self._suite_results else self._current_result
+        if not data_to_export:
+            messagebox.showinfo("Nothing to Export", "Run an analysis before exporting.")
+            return
+
+        output_path = filedialog.asksaveasfilename(
+            title="Export Analysis Summary CSV",
+            defaultextension=".csv",
+            filetypes=[("CSV files", "*.csv")],
+            initialfile="analysis_summary.csv",
+        )
+        if not output_path:
+            return
+
+        try:
+            saved_path = self._summary_exporter.export(data_to_export, output_path)
+            messagebox.showinfo("Export Complete", f"Saved summary CSV to:\n{saved_path}")
+        except Exception as error:
+            messagebox.showerror("Export Failed", str(error))
+
+    def _export_cases_csv(self):
+        if self._current_result is None:
+            messagebox.showinfo("Nothing to Export", "Run an analysis before exporting cases.")
+            return
+
+        output_path = filedialog.asksaveasfilename(
+            title="Export Matched Cases CSV",
+            defaultextension=".csv",
+            filetypes=[("CSV files", "*.csv")],
+            initialfile="matched_cases.csv",
+        )
+        if not output_path:
+            return
+
+        try:
+            saved_path = self._case_list_exporter.export(self._current_result, output_path)
+            messagebox.showinfo("Export Complete", f"Saved matched cases CSV to:\n{saved_path}")
+        except Exception as error:
+            messagebox.showerror("Export Failed", str(error))
